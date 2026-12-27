@@ -1,0 +1,110 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ★ 이 한 줄만 바꾸세요: 맨 처음 가입할 개발자(본인)의 Google 이메일
+    //   나머지 팀원은 가입한 개발자가 홈페이지에서 초대합니다. 권한은 모두 똑같습니다.
+    function firstEmail() { return 'smartbotsurpport@gmail.com'; }
+
+    // request.auth의 이메일은 Google이 확인해 준 값이라 브라우저에서 꾸며낼 수 없음
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true
+                            && request.auth.token.firebase.sign_in_provider in ['google.com', 'password']; }
+    function myEmail()  { return request.auth.token.email.lower(); }
+    function isFirst()  { return signedIn() && myEmail() == firstEmail().lower(); }
+    function isDev()    { return signedIn() && exists(/databases/$(database)/documents/developers/$(myEmail())); }
+
+    function isAdmin()  { return isFirst(); }
+
+    function text(v, max)  { return v is string && v.size() <= max; }
+    function httpsUrl(v)   { return v is string && v.size() <= 500 && v.matches('https://[^ ]+'); }
+
+    match /{document=**} { allow read, write: if isAdmin(); }
+
+    // 개발자: 초대받은 본인만 가입할 수 있음. 비밀번호나 코드가 없으므로 새어 나갈 것도 없음
+    match /developers/{email} {
+      allow get:    if signedIn() && email == myEmail() || isDev();
+      allow list:   if isDev();
+      allow create: if signedIn() && email == myEmail()
+                    && request.resource.data.keys().hasOnly(['name','invitedBy','joinedAt'])
+                    && text(request.resource.data.name, 40) && request.resource.data.name.size() > 0
+                    && request.resource.data.joinedAt == request.time
+                    && ( (isFirst() && request.resource.data.invitedBy == '')
+                      || (exists(/databases/$(database)/documents/invites/$(email))
+                          && request.resource.data.invitedBy == get(/databases/$(database)/documents/invites/$(email)).data.byName
+                          && !existsAfter(/databases/$(database)/documents/invites/$(email))) );
+      // 관리자: 바로 추가, 이름 변경, 내보내기
+      allow create: if isAdmin() && request.resource.data.keys().hasOnly(['name','invitedBy','joinedAt'])
+                    && text(request.resource.data.name, 40);
+      allow update: if isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+                    && text(request.resource.data.name, 40);
+      allow delete: if isAdmin() && email != myEmail();
+    }
+
+    // 초대장: 개발자가 만들고, 본인은 자기 것만 볼 수 있음. 가입하는 순간 지워짐
+    match /invites/{email} {
+      allow get:    if signedIn() && email == myEmail() || isDev();
+      allow list:   if isDev();
+      allow create: if isDev() && email == email.lower() && email.matches('[^@ ]+@[^@ ]+[.][^@ ]+')
+                    && request.resource.data.keys().hasOnly(['byName','byUid','createdAt'])
+                    && request.resource.data.byName == get(/databases/$(database)/documents/developers/$(myEmail())).data.name
+                    && request.resource.data.byUid == request.auth.uid
+                    && request.resource.data.createdAt == request.time;
+      allow delete: if isDev() || (signedIn() && email == myEmail());
+    }
+
+    // 첫 개발자인지 확인하는 용도 (문서는 만들지 않음)
+    match /starter/check { allow get: if isFirst(); }
+
+    // 게임: 공개된 것은 누구나 보고, 올린 사람만 고침
+    match /games/{id} {
+      function valid(g) {
+        return g.keys().hasOnly(['title','tagline','desc','controls','genre','env','repoUrl','playUrl','coverUrl','icon','cover','credits',
+                                 'status','ownerUid','ownerName','createdAt','updatedAt'])
+          && text(g.title, 40) && g.title.size() > 0
+          && text(g.tagline, 80) && text(g.desc, 3000) && text(g.controls, 1000)
+          && text(g.genre, 20) && text(g.ownerName, 40)
+          && g.env is list && g.env.size() <= 8
+          && httpsUrl(g.playUrl)
+          && (g.repoUrl == '' || httpsUrl(g.repoUrl))
+          && (g.coverUrl == '' || httpsUrl(g.coverUrl))
+          && text(g.get('icon', ''), 60000) && text(g.get('cover', ''), 130000)
+          && g.get('credits', []) is list && g.get('credits', []).size() <= 20
+          && g.status in ['public', 'hidden']
+          && g.updatedAt == request.time;
+      }
+      allow read:   if resource.data.status == 'public' || isDev();
+      allow create: if isDev() && valid(request.resource.data)
+                    && request.resource.data.ownerUid == request.auth.uid
+                    && request.resource.data.createdAt == request.time;
+      allow update: if isDev() && valid(request.resource.data)
+                    && (resource.data.ownerUid == request.auth.uid || isAdmin())
+                    && request.resource.data.ownerUid == resource.data.ownerUid
+                    && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isDev() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 플레이 화면 사진: 게임을 볼 수 있는 사람이 보고, 그 게임을 올린 사람만 바꿈
+    match /shots/{id} {
+      function game()       { return /databases/$(database)/documents/games/$(id); }
+      allow get:            if isDev() || get(game()).data.status == 'public';
+      allow create, update: if isDev() && request.resource.data.keys().hasOnly(['list'])
+                            && request.resource.data.list is list && request.resource.data.list.size() <= 5
+                            && (getAfter(game()).data.ownerUid == request.auth.uid || isAdmin());
+      allow delete:         if isDev() && (get(game()).data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 소식: 누구나 읽고, 개발자가 씀. 쓴 사람만 지움
+    match /news/{id} {
+      allow read:   if true;
+      allow create: if isDev()
+                    && request.resource.data.keys().hasOnly(['kind','title','body','gameId','ownerUid','ownerName','createdAt'])
+                    && text(request.resource.data.kind, 10)
+                    && text(request.resource.data.title, 80) && request.resource.data.title.size() > 0
+                    && text(request.resource.data.body, 5000)
+                    && text(request.resource.data.gameId, 60) && text(request.resource.data.ownerName, 40)
+                    && request.resource.data.ownerUid == request.auth.uid
+                    && request.resource.data.createdAt == request.time;
+      allow delete: if isDev() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+  }
+}

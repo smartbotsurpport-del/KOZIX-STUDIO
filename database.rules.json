@@ -1,0 +1,2 @@
+{"rules":{"stats":{".read":true,"$game":{"$k":{
+  ".write":"$game.length < 40 && ($k === 'plays' || $k === 'likes') && newData.val() === (data.exists() ? data.val() + 1 : 1)"}}}}}
